@@ -31,6 +31,7 @@ ignored = [
   "google.golang.org/protobuf",
   "cloud.google.com/go",
   "cloud.google.com/go/storage",
+  "buf.build/gen/go/bufbuild/protovalidate/protocolbuffers/go", # Apache 2.0
 
   "gomodules.xyz/orderedmap", # MIT
   "github.com/form3tech-oss/jwt-go", # MIT
