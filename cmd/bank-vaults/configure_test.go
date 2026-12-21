@@ -18,6 +18,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -26,21 +27,33 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// fakeVault records the calls in order. Sealed returns the scripted values,
-// then false; Configure fails for the failing paths.
+// fakeVault records the calls in order. Sealed fails sealedErrs times, then
+// returns the scripted values, then false; Configure fails for the failing
+// paths.
 type fakeVault struct {
-	calls   []string
-	sealed  []bool
-	failing map[string]bool
+	calls      []string
+	sealedErrs int
+	sealed     []bool
+	failing    map[string]bool
+	onLoad     func()
 }
 
 func (f *fakeVault) LoadConfig(path string, _ map[string]any) error {
 	f.calls = append(f.calls, "load:"+path)
+	if f.onLoad != nil {
+		f.onLoad()
+	}
 
 	return nil
 }
 
 func (f *fakeVault) Sealed() (bool, error) {
+	if f.sealedErrs > 0 {
+		f.sealedErrs--
+		f.calls = append(f.calls, "sealed:error")
+
+		return false, errors.New("sealed check failed")
+	}
 	sealed := false
 	if len(f.sealed) > 0 {
 		sealed, f.sealed = f.sealed[0], f.sealed[1:]
@@ -73,10 +86,37 @@ func runBatches(v *fakeVault, opts applyOptions, batches ...[]*configFile) error
 	return processBatches(context.Background(), v, configurations, opts)
 }
 
+// runRounds queues each batch only once the previous one is being applied, so
+// that they are not merged and every batch is a round of its own.
+func runRounds(v *fakeVault, opts applyOptions, rounds ...[]*configFile) error {
+	configurations := make(chan []*configFile, 1)
+	configurations <- rounds[0]
+	next, closed := rounds[1:], false
+	v.onLoad = func() {
+		if closed || len(configurations) > 0 {
+			return
+		}
+		if len(next) == 0 {
+			close(configurations)
+			closed = true
+
+			return
+		}
+		configurations <- next[0]
+		next = next[1:]
+	}
+
+	if opts.backoff == nil {
+		opts.backoff = &backoff.Backoff{Min: time.Millisecond, Max: time.Second, Factor: 2}
+	}
+
+	return processBatches(context.Background(), v, configurations, opts)
+}
+
 // daemon returns the options of the daemon mode, recording the retries.
 func daemon(v *fakeVault) applyOptions {
-	return applyOptions{retry: func(path string, delay time.Duration) {
-		v.calls = append(v.calls, fmt.Sprintf("retry:%s:%s", path, delay))
+	return applyOptions{retry: func(paths []string, delay time.Duration) {
+		v.calls = append(v.calls, fmt.Sprintf("retry:%s:%s", strings.Join(paths, ","), delay))
 	}}
 }
 
@@ -124,7 +164,8 @@ func TestProcessBatchesWaitsForUnseal(t *testing.T) {
 	}, v.calls)
 }
 
-// The daemon retries a failed file with the backoff, which any success resets.
+// The daemon retries the failed files of a round together with the backoff,
+// which any success resets.
 func TestProcessBatchesRetriesInDaemonMode(t *testing.T) {
 	v := &fakeVault{failing: map[string]bool{"a.yml": true, "c.yml": true}}
 	err := runBatches(v, daemon(v), []*configFile{{Path: "a.yml"}, {Path: "b.yml"}, {Path: "c.yml"}})
@@ -132,9 +173,10 @@ func TestProcessBatchesRetriesInDaemonMode(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, []string{
 		"load:a.yml", "load:b.yml", "load:c.yml",
-		"sealed:false", "configure:a.yml", "retry:a.yml:1ms",
+		"sealed:false", "configure:a.yml",
 		"sealed:false", "configure:b.yml",
-		"sealed:false", "configure:c.yml", "retry:c.yml:1ms",
+		"sealed:false", "configure:c.yml",
+		"retry:a.yml,c.yml:1ms",
 	}, v.calls)
 }
 
@@ -166,46 +208,100 @@ func TestProcessBatchesFatalStopsAtFirstFailure(t *testing.T) {
 	}, v.calls)
 }
 
-// With --max-failures the daemon gives up after that many failed applies in a
-// row, so the failure is visible on the pod.
-func TestProcessBatchesMaxFailuresGivesUp(t *testing.T) {
+// With --max-failures the daemon gives up after that many failed rounds in a
+// row, however many files fail in each round.
+func TestProcessBatchesMaxFailuresCountsRounds(t *testing.T) {
 	v := &fakeVault{failing: map[string]bool{"a.yml": true}}
 	opts := daemon(v)
 	opts.maxFailures = 3
-	err := runBatches(v, opts,
-		[]*configFile{{Path: "a.yml"}},
-		[]*configFile{{Path: "a.yml"}},
-	)
-	require.NoError(t, err, "two failures stay under the limit")
+	err := runRounds(v, opts, []*configFile{{Path: "a.yml"}}, []*configFile{{Path: "a.yml"}})
+	require.NoError(t, err, "two failed rounds stay under the limit")
+	assert.Equal(t, []string{
+		"load:a.yml", "sealed:false", "configure:a.yml", "retry:a.yml:1ms",
+		"load:a.yml", "sealed:false", "configure:a.yml", "retry:a.yml:2ms",
+	}, v.calls)
 
-	v = &fakeVault{failing: map[string]bool{"a.yml": true}}
-	opts = daemon(v)
-	opts.maxFailures = 2
-	configurations := make(chan []*configFile, 2)
-	configurations <- []*configFile{{Path: "a.yml"}}
-	opts.retry = func(path string, _ time.Duration) {
-		configurations <- []*configFile{{Path: path}}
+	files := []*configFile{{Path: "a.yml"}, {Path: "b.yml"}, {Path: "c.yml"}, {Path: "d.yml"}}
+	v = &fakeVault{failing: map[string]bool{"a.yml": true, "b.yml": true, "c.yml": true, "d.yml": true}}
+	configurations := make(chan []*configFile, 1)
+	configurations <- files
+	retries := 0
+	opts = applyOptions{
+		maxFailures: 3,
+		backoff:     &backoff.Backoff{Min: time.Millisecond, Max: time.Second, Factor: 2},
+		retry: func(paths []string, _ time.Duration) {
+			retries++
+			assert.Len(t, paths, len(files))
+			configurations <- files
+		},
 	}
-	opts.backoff = &backoff.Backoff{Min: time.Millisecond, Max: time.Second, Factor: 2}
 
 	err = processBatches(context.Background(), v, configurations, opts)
-	require.ErrorContains(t, err, "giving up after 2 failed attempts")
-	assert.Equal(t, []string{
-		"load:a.yml", "sealed:false", "configure:a.yml",
-		"load:a.yml", "sealed:false", "configure:a.yml",
-	}, v.calls)
+	require.ErrorIs(t, err, errGaveUp)
+	require.ErrorContains(t, err, "after 3 failed attempts in a row")
+	assert.Equal(t, 2, retries)
+	configures := 0
+	for _, call := range v.calls {
+		if strings.HasPrefix(call, "configure:") {
+			configures++
+		}
+	}
+	assert.Equal(t, 3*len(files), configures)
 }
 
-// A successful apply resets the count of failures in a row.
+// A round without failures resets the count of failures in a row.
 func TestProcessBatchesMaxFailuresResetsOnSuccess(t *testing.T) {
 	v := &fakeVault{failing: map[string]bool{"a.yml": true}}
 	opts := daemon(v)
 	opts.maxFailures = 2
-	err := runBatches(v, opts,
+	err := runRounds(v, opts,
 		[]*configFile{{Path: "a.yml"}},
 		[]*configFile{{Path: "b.yml"}},
 		[]*configFile{{Path: "a.yml"}},
 	)
 
 	require.NoError(t, err)
+	assert.Equal(t, []string{
+		"load:a.yml", "sealed:false", "configure:a.yml", "retry:a.yml:1ms",
+		"load:b.yml", "sealed:false", "configure:b.yml",
+		"load:a.yml", "sealed:false", "configure:a.yml", "retry:a.yml:1ms",
+	}, v.calls)
+}
+
+// A sealed Vault and failed sealed checks count against --max-failures too.
+func TestProcessBatchesMaxFailuresCountsSealedChecks(t *testing.T) {
+	v := &fakeVault{sealed: []bool{true, true, true}}
+	opts := daemon(v)
+	opts.maxFailures = 2
+	err := runBatches(v, opts, []*configFile{{Path: "a.yml"}})
+
+	require.ErrorIs(t, err, errGaveUp)
+	require.ErrorContains(t, err, "vault is sealed")
+	assert.Equal(t, []string{"load:a.yml", "sealed:true", "sealed:true"}, v.calls)
+
+	v = &fakeVault{sealedErrs: 3}
+	opts = daemon(v)
+	opts.maxFailures = 2
+	err = runBatches(v, opts, []*configFile{{Path: "a.yml"}})
+
+	require.ErrorIs(t, err, errGaveUp)
+	require.ErrorContains(t, err, "sealed check failed")
+	assert.Equal(t, []string{"load:a.yml", "sealed:error", "sealed:error"}, v.calls)
+}
+
+// --once ignores --max-failures: every file is applied and the run fails at
+// the end.
+func TestProcessBatchesOnceIgnoresMaxFailures(t *testing.T) {
+	v := &fakeVault{sealed: []bool{true}, failing: map[string]bool{"a.yml": true, "b.yml": true}}
+	err := runBatches(v, applyOptions{maxFailures: 1},
+		[]*configFile{{Path: "a.yml"}, {Path: "b.yml"}, {Path: "c.yml"}})
+
+	require.Error(t, err)
+	require.NotErrorIs(t, err, errGaveUp)
+	assert.Equal(t, []string{
+		"load:a.yml", "load:b.yml", "load:c.yml",
+		"sealed:true", "sealed:false", "configure:a.yml",
+		"sealed:false", "configure:b.yml",
+		"sealed:false", "configure:c.yml",
+	}, v.calls)
 }

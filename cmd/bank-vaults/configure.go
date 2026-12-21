@@ -134,8 +134,8 @@ var configureCmd = &cobra.Command{
 		}
 		// With --once the channel is closed, there is nothing to retry
 		if !runOnce {
-			opts.retry = func(path string, delay time.Duration) {
-				go handleConfigurationError(parser, path, configurations, delay)
+			opts.retry = func(paths []string, delay time.Duration) {
+				go handleConfigurationError(parser, paths, configurations, delay)
 			}
 		}
 
@@ -156,13 +156,37 @@ type applyOptions struct {
 	unsealPeriod time.Duration
 	// fatal stops at the first failed file
 	fatal bool
-	// maxFailures stops after this many failed applies in a row, with no
-	// successful one in between; 0 keeps retrying forever
+	// maxFailures stops the daemon after this many failed attempts in a row:
+	// rounds with a failed file, sealed checks that fail or find Vault sealed.
+	// A round without failures resets the count; 0 keeps retrying forever.
+	// Ignored with --once.
 	maxFailures int
 	backoff     *backoff.Backoff
-	// retry re-queues a failed file after delay; nil with --once, which then
-	// fails once every file is applied
-	retry func(path string, delay time.Duration)
+	// retry re-queues the failed files of a round after delay; nil with
+	// --once, which then fails once every file is applied
+	retry func(paths []string, delay time.Duration)
+}
+
+var errGaveUp = errors.New("giving up configuring vault")
+
+// failureLimit counts the failed attempts in a row; max 0 means no limit.
+type failureLimit struct {
+	max   int
+	count int
+}
+
+// fail records a failed attempt and returns an errGaveUp error once the limit
+// is reached.
+func (l *failureLimit) fail(err error) error {
+	if l.max <= 0 {
+		return nil
+	}
+	l.count++
+	if l.count < l.max {
+		return nil
+	}
+
+	return fmt.Errorf("%w after %d failed attempts in a row: %w", errGaveUp, l.count, err)
 }
 
 // processBatches loads every file of a batch, with the batches already queued,
@@ -170,7 +194,10 @@ type applyOptions struct {
 // ones declare.
 func processBatches(ctx context.Context, v configurer, configurations <-chan []*configFile, opts applyOptions) error {
 	failed := false
-	consecutiveFailures := 0
+	limit := &failureLimit{}
+	if opts.retry != nil {
+		limit.max = opts.maxFailures
+	}
 	for batch := range configurations {
 		// Load the batches already queued too (see vault.LoadConfig)
 	drain:
@@ -194,39 +221,50 @@ func processBatches(ctx context.Context, v configurer, configurations <-chan []*
 
 		// Configure applies the latest version of a file, apply it once
 		applied := map[string]bool{}
+		var failedPaths []string
+		var lastErr error
 		for _, config := range batch {
 			if applied[config.Path] {
 				continue
 			}
 			applied[config.Path] = true
 
-			if err := applyConfig(ctx, v, config.Path, opts.unsealPeriod); err != nil {
+			if err := applyConfig(ctx, v, config.Path, opts.unsealPeriod, limit); err != nil {
+				if errors.Is(err, errGaveUp) {
+					return err
+				}
 				slog.Error(fmt.Sprintf("error configuring vault: %s", err.Error()))
 				failedConfigurationsCount++
-				consecutiveFailures++
 				if opts.fatal {
 					return err
 				}
-				if opts.maxFailures > 0 && consecutiveFailures >= opts.maxFailures {
-					return fmt.Errorf("giving up after %d failed attempts in a row to configure vault: %w", consecutiveFailures, err)
-				}
-				if opts.retry == nil {
-					failed = true
-
-					continue
-				}
-				// Failed configuration handler - Increase the backoff sleep
-				opts.retry(config.Path, opts.backoff.Duration())
+				failedPaths = append(failedPaths, config.Path)
+				lastErr = err
 
 				continue
 			}
 
 			// On *any* successful configuration reset the backoff
 			opts.backoff.Reset()
-			consecutiveFailures = 0
 			successfulConfigurationsCount++
 			slog.Info("successfully configured vault")
 		}
+
+		if len(failedPaths) == 0 {
+			limit.count = 0
+
+			continue
+		}
+		if opts.retry == nil {
+			failed = true
+
+			continue
+		}
+		if err := limit.fail(lastErr); err != nil {
+			return err
+		}
+		// Failed configuration handler - Increase the backoff sleep
+		opts.retry(failedPaths, opts.backoff.Duration())
 	}
 
 	if failed {
@@ -236,13 +274,17 @@ func processBatches(ctx context.Context, v configurer, configurations <-chan []*
 	return nil
 }
 
-// applyConfig waits for Vault to be unsealed, then configures the file.
-func applyConfig(ctx context.Context, v configurer, path string, unsealPeriod time.Duration) error {
+// applyConfig waits for Vault to be unsealed, then configures the file. Every
+// failed or sealed check counts against the limit.
+func applyConfig(ctx context.Context, v configurer, path string, unsealPeriod time.Duration, limit *failureLimit) error {
 	slog.Info(fmt.Sprintf("applying config file: %s", path))
 	for {
 		slog.Info("checking if vault is sealed...")
 		sealed, err := v.Sealed()
 		if err != nil {
+			if gaveUp := limit.fail(fmt.Errorf("error checking if vault is sealed: %w", err)); gaveUp != nil {
+				return gaveUp
+			}
 			slog.Error(fmt.Sprintf("error checking if vault is sealed: %s, waiting %s before trying again...", err.Error(), unsealPeriod))
 			time.Sleep(unsealPeriod)
 
@@ -251,6 +293,9 @@ func applyConfig(ctx context.Context, v configurer, path string, unsealPeriod ti
 
 		// If vault is sealed, we stop here and wait another unsealPeriod
 		if sealed {
+			if gaveUp := limit.fail(errors.New("vault is sealed")); gaveUp != nil {
+				return gaveUp
+			}
 			slog.Info(fmt.Sprintf("vault is sealed, waiting %s before trying again...", unsealPeriod))
 			time.Sleep(unsealPeriod)
 
@@ -262,14 +307,18 @@ func applyConfig(ctx context.Context, v configurer, path string, unsealPeriod ti
 	}
 }
 
-func handleConfigurationError(parser multiparser.Parser, vaultConfigFile string, configurations chan<- []*configFile, sleepTime time.Duration) {
+func handleConfigurationError(parser multiparser.Parser, vaultConfigFiles []string, configurations chan<- []*configFile, sleepTime time.Duration) {
 	// This handler will sleep for a exponential backoff amount of time and re-inject the failed configuration into the
 	// configurations channel to be re-applied to vault
 	// Eventually consistent model - all recoverable errors (5xx and configs that depend on other configs) will be eventually fixed
 	// non recoverable errors will be retried and keep failing every MAX BACKOFF seconds, increasing the error counters ont he vault-configurator pod.
-	slog.Info(fmt.Sprintf("Failed applying configuration file: %s , sleeping for %s before trying again", vaultConfigFile, sleepTime))
+	slog.Info(fmt.Sprintf("Failed applying configuration files: %s , sleeping for %s before trying again", strings.Join(vaultConfigFiles, ", "), sleepTime))
 	time.Sleep(sleepTime)
-	configurations <- []*configFile{parseConfiguration(parser, vaultConfigFile)}
+	batch := make([]*configFile, 0, len(vaultConfigFiles))
+	for _, vaultConfigFile := range vaultConfigFiles {
+		batch = append(batch, parseConfiguration(parser, vaultConfigFile))
+	}
+	configurations <- batch
 }
 
 func watchConfigurations(parser multiparser.Parser, vaultConfigFiles []string, configurations chan<- []*configFile) error {
@@ -365,7 +414,7 @@ func init() {
 	configBoolVar(configureCmd, cfgFatal, false, "Make configuration errors fatal to the configurator")
 	configStringSliceVar(configureCmd, cfgVaultConfigFile, []string{internalVault.DefaultConfigFile}, "The filename of the YAML/JSON Vault configuration")
 	configBoolVar(configureCmd, cfgDisableMetrics, false, "Disable configurer metrics")
-	configIntVar(configureCmd, cfgMaxFailures, 0, "Exit with an error after this many failed attempts in a row to apply the configuration, so the failure shows on the pod (0 retries forever)")
+	configIntVar(configureCmd, cfgMaxFailures, 0, "Exit with an error after this many failed attempts in a row to apply the configuration, counting failed rounds and failed or sealed Vault checks, so the failure shows on the pod (0 retries forever, ignored with --once)")
 
 	rootCmd.AddCommand(configureCmd)
 }
