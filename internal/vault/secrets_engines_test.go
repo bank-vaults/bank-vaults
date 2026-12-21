@@ -17,6 +17,7 @@ package vault
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -160,53 +161,110 @@ func TestAddManagedSecretsEnginesReplacesAccessorInSans(t *testing.T) {
 	assert.Equal(t, "1h", role["max_ttl"])
 }
 
-// newRolePurgeTestVault returns a vault backed by a fake Vault server that
-// serves the given LIST responses, and the paths it received a DELETE for.
-func newRolePurgeTestVault(t *testing.T, lists map[string][]string) (*vault, func() []string) {
+// rolePurgeServer is a fake Vault server for the role purge tests. It serves
+// the given mounts (path to type) and LIST responses, fails the requests
+// listed in failures ("METHOD /path") with a 500 and records the paths it
+// received a DELETE or a LIST for.
+type rolePurgeServer struct {
+	mounts   map[string]string
+	lists    map[string][]string
+	failures map[string]bool
+
+	mu          sync.Mutex
+	deletes     []string
+	listedPaths []string
+}
+
+func (s *rolePurgeServer) deleted() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	return slices.Clone(s.deletes)
+}
+
+func (s *rolePurgeServer) listed() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	return slices.Clone(s.listedPaths)
+}
+
+func (s *rolePurgeServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	// The client sends a LIST as a GET with list=true
+	method := r.Method
+	if method == http.MethodGet && r.URL.Query().Get("list") == "true" {
+		method = "LIST"
+	}
+	if s.failures[method+" "+r.URL.Path] {
+		w.WriteHeader(http.StatusInternalServerError)
+		return
+	}
+
+	switch {
+	case method == http.MethodGet && r.URL.Path == "/v1/sys/mounts":
+		mounts := map[string]any{}
+		for path, mountType := range s.mounts {
+			mounts[path+"/"] = map[string]any{"type": mountType}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(map[string]any{"data": mounts}) //nolint:errcheck
+	case method == http.MethodGet && r.URL.Path == "/v1/sys/auth":
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{}}) //nolint:errcheck
+	case method == http.MethodDelete:
+		s.mu.Lock()
+		s.deletes = append(s.deletes, r.URL.Path)
+		s.mu.Unlock()
+		w.WriteHeader(http.StatusNoContent)
+	case method == "LIST":
+		s.mu.Lock()
+		s.listedPaths = append(s.listedPaths, r.URL.Path)
+		s.mu.Unlock()
+		keys, ok := s.lists[r.URL.Path]
+		if !ok {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{"keys": keys}}) //nolint:errcheck
+	default:
+		w.WriteHeader(http.StatusNoContent)
+	}
+}
+
+// newRolePurgeTestVault returns a vault backed by the given fake Vault server.
+func newRolePurgeTestVault(t *testing.T, server *rolePurgeServer) *vault {
 	t.Helper()
 
-	var mu sync.Mutex
-	var deletes []string
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.Method {
-		case http.MethodDelete:
-			mu.Lock()
-			deletes = append(deletes, r.URL.Path)
-			mu.Unlock()
-			w.WriteHeader(http.StatusNoContent)
-		case http.MethodGet, "LIST":
-			keys, ok := lists[r.URL.Path]
-			if !ok {
-				w.WriteHeader(http.StatusNotFound)
-				return
-			}
-			w.Header().Set("Content-Type", "application/json")
-			json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{"keys": keys}}) //nolint:errcheck
-		default:
-			w.WriteHeader(http.StatusNoContent)
-		}
-	}))
+	srv := httptest.NewServer(server)
 	t.Cleanup(srv.Close)
 
 	cfg := api.DefaultConfig()
 	cfg.Address = srv.URL
+	cfg.MaxRetries = 0
 	cl, err := api.NewClient(cfg)
 	require.NoError(t, err)
 
 	vi, err := New(context.Background(), rootTokenStore{}, cl, Config{StoreRootToken: true})
 	require.NoError(t, err)
 
-	return vi.(*vault), func() []string {
-		mu.Lock()
-		defer mu.Unlock()
+	return vi.(*vault)
+}
 
-		return slices.Clone(deletes)
+// loadRolePurgeConfigs loads the given config files in order into v.
+func loadRolePurgeConfigs(t *testing.T, v *vault, configs ...string) {
+	t.Helper()
+
+	for i, config := range configs {
+		require.NoError(t, v.LoadConfig(fmt.Sprintf("config-%d.yml", i), parseTestConfig(t, config)))
 	}
+	v.managed = v.managedConfig()
 }
 
 const rolePurgeConfig = `
 purgeUnmanagedConfig:
   enabled: true
+  secrets-engine-roles: true
 secrets:
   - path: aws
     type: aws
@@ -230,6 +288,14 @@ secrets:
         - name: managed
 `
 
+var rolePurgeMounts = map[string]string{
+	"aws":     "aws",
+	"db":      "database",
+	"transit": "transit",
+	"secret":  "kv",
+	"plugin":  "my-custom-plugin",
+}
+
 func TestRemoveUnmanagedSecretsEngineRoles(t *testing.T) {
 	lists := map[string][]string{
 		"/v1/aws/roles":       {"role-1", "role-2"},
@@ -242,80 +308,115 @@ func TestRemoveUnmanagedSecretsEngineRoles(t *testing.T) {
 		config  string
 		deletes []string
 	}{
-		"purge enabled": {
+		"role purge switched on": {
 			config: rolePurgeConfig,
 			// db/roles and transit/keys aren't declared or purgeable, so they stay
 			deletes: []string{"/v1/aws/roles/role-2", "/v1/db/static-roles/old-app"},
 		},
+		"role purge not switched on": {
+			config: strings.Replace(rolePurgeConfig, "  secrets-engine-roles: true\n", "", 1),
+		},
 		"secrets excluded": {
 			config: strings.Replace(rolePurgeConfig, "enabled: true", "enabled: true\n  exclude:\n    secrets: true", 1),
 		},
+		"roles excluded": {
+			config: strings.Replace(rolePurgeConfig, "enabled: true", "enabled: true\n  exclude:\n    secrets-engine-roles: true", 1),
+		},
 		"purge disabled": {
-			config: `
-secrets:
-  - path: aws
-    type: aws
-    configuration:
-      roles:
-        - name: role-1
-`,
+			config: strings.Replace(rolePurgeConfig, "enabled: true", "enabled: false", 1),
 		},
 	}
 
 	for name, test := range tests {
 		t.Run(name, func(t *testing.T) {
-			v, deletes := newRolePurgeTestVault(t, lists)
-
-			require.NoError(t, v.LoadConfig("base.yml", parseTestConfig(t, test.config)))
-			v.managed = v.managedConfig()
+			server := &rolePurgeServer{mounts: rolePurgeMounts, lists: lists}
+			v := newRolePurgeTestVault(t, server)
+			loadRolePurgeConfigs(t, v, test.config)
 
 			require.NoError(t, v.removeUnmanagedSecretsEngineRoles())
-			assert.ElementsMatch(t, test.deletes, deletes())
+			assert.ElementsMatch(t, test.deletes, server.deleted())
 		})
 	}
 }
 
+// The role purge switch and its exclude key can live in different files.
+func TestRemoveUnmanagedSecretsEngineRolesExcludedInOtherFile(t *testing.T) {
+	server := &rolePurgeServer{mounts: rolePurgeMounts, lists: map[string][]string{
+		"/v1/aws/roles": {"role-1", "role-2"},
+	}}
+	v := newRolePurgeTestVault(t, server)
+	loadRolePurgeConfigs(t, v, rolePurgeConfig, `
+purgeUnmanagedConfig:
+  exclude:
+    secrets-engine-roles: true
+`)
+
+	require.NoError(t, v.removeUnmanagedSecretsEngineRoles())
+	assert.Empty(t, server.deleted())
+}
+
 // Roles declared by another loaded config file must survive the purge.
 func TestRemoveUnmanagedSecretsEngineRolesKeepsRolesOfOtherFiles(t *testing.T) {
-	v, deletes := newRolePurgeTestVault(t, map[string][]string{
+	server := &rolePurgeServer{mounts: rolePurgeMounts, lists: map[string][]string{
 		"/v1/aws/roles": {"role-1", "role-2", "role-3"},
-	})
-
-	require.NoError(t, v.LoadConfig("base.yml", parseTestConfig(t, `
+	}}
+	v := newRolePurgeTestVault(t, server)
+	loadRolePurgeConfigs(t, v, `
 purgeUnmanagedConfig:
   enabled: true
+  secrets-engine-roles: true
 secrets:
   - path: aws/
     type: aws
     configuration:
       roles:
         - name: role-1
-`)))
-	require.NoError(t, v.LoadConfig("other.yml", parseTestConfig(t, `
+`, `
 secrets:
   - path: aws
     type: aws
     configuration:
       roles:
         - name: role-2
-`)))
-	v.managed = v.managedConfig()
+`)
 
 	require.NoError(t, v.removeUnmanagedSecretsEngineRoles())
-	assert.Equal(t, []string{"/v1/aws/roles/role-3"}, deletes())
+	assert.Equal(t, []string{"/v1/aws/roles/role-3"}, server.deleted())
+}
+
+// An empty roles list declares no roles, so the whole collection is purged.
+func TestRemoveUnmanagedSecretsEngineRolesEmptyListPurgesAll(t *testing.T) {
+	server := &rolePurgeServer{mounts: rolePurgeMounts, lists: map[string][]string{
+		"/v1/aws/roles": {"role-1", "role-2"},
+	}}
+	v := newRolePurgeTestVault(t, server)
+	loadRolePurgeConfigs(t, v, `
+purgeUnmanagedConfig:
+  enabled: true
+  secrets-engine-roles: true
+secrets:
+  - path: aws
+    type: aws
+    configuration:
+      roles: []
+`)
+
+	require.NoError(t, v.removeUnmanagedSecretsEngineRoles())
+	assert.ElementsMatch(t, []string{"/v1/aws/roles/role-1", "/v1/aws/roles/role-2"}, server.deleted())
 }
 
 // KV and unknown plugin mounts can hold ordinary data under roles/, so the
 // purge must never touch them.
 func TestRemoveUnmanagedSecretsEngineRolesSkipsUnknownEngineTypes(t *testing.T) {
-	v, deletes := newRolePurgeTestVault(t, map[string][]string{
+	server := &rolePurgeServer{mounts: rolePurgeMounts, lists: map[string][]string{
 		"/v1/secret/roles": {"declared", "user-data"},
 		"/v1/plugin/roles": {"declared", "other"},
-	})
-
-	require.NoError(t, v.LoadConfig("base.yml", parseTestConfig(t, `
+	}}
+	v := newRolePurgeTestVault(t, server)
+	loadRolePurgeConfigs(t, v, `
 purgeUnmanagedConfig:
   enabled: true
+  secrets-engine-roles: true
 secrets:
   - path: secret
     type: kv
@@ -330,11 +431,121 @@ secrets:
     configuration:
       roles:
         - name: declared
-`)))
-	v.managed = v.managedConfig()
+`)
 
 	require.NoError(t, v.removeUnmanagedSecretsEngineRoles())
-	assert.Empty(t, deletes())
+	assert.Empty(t, server.deleted())
+}
+
+// A config entry whose type differs from the real mount (here a database
+// entry colliding with a KV v1 mount) must not list or delete anything there.
+func TestRemoveUnmanagedSecretsEngineRolesChecksRealMountType(t *testing.T) {
+	server := &rolePurgeServer{mounts: rolePurgeMounts, lists: map[string][]string{
+		"/v1/secret/roles": {"declared", "user-data"},
+		"/v1/aws/roles":    {"role-1", "role-2"},
+	}}
+	v := newRolePurgeTestVault(t, server)
+	loadRolePurgeConfigs(t, v, `
+purgeUnmanagedConfig:
+  enabled: true
+  secrets-engine-roles: true
+secrets:
+  - path: secret
+    type: database
+    configuration:
+      roles:
+        - name: declared
+  - path: aws
+    type: aws
+    configuration:
+      roles:
+        - name: role-1
+`)
+
+	require.NoError(t, v.removeUnmanagedSecretsEngineRoles())
+	assert.Equal(t, []string{"/v1/aws/roles/role-2"}, server.deleted())
+	assert.NotContains(t, server.listed(), "/v1/secret/roles")
+}
+
+// List and Delete failures must be returned, not swallowed.
+func TestRemoveUnmanagedSecretsEngineRolesErrors(t *testing.T) {
+	config := `
+purgeUnmanagedConfig:
+  enabled: true
+  secrets-engine-roles: true
+secrets:
+  - path: aws
+    type: aws
+    configuration:
+      roles:
+        - name: role-1
+`
+	tests := map[string]struct {
+		failure string
+		err     string
+	}{
+		"list mounts": {failure: "GET /v1/sys/mounts", err: "error reading mounts"},
+		"list roles":  {failure: "LIST /v1/aws/roles", err: "error listing aws/roles"},
+		"delete role": {failure: "DELETE /v1/aws/roles/role-2", err: "error removing aws/roles/role-2"},
+	}
+
+	for name, test := range tests {
+		t.Run(name, func(t *testing.T) {
+			server := &rolePurgeServer{
+				mounts:   rolePurgeMounts,
+				lists:    map[string][]string{"/v1/aws/roles": {"role-1", "role-2"}},
+				failures: map[string]bool{test.failure: true},
+			}
+			v := newRolePurgeTestVault(t, server)
+			loadRolePurgeConfigs(t, v, config)
+
+			err := v.removeUnmanagedSecretsEngineRoles()
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), test.err)
+		})
+	}
+}
+
+// configureSecretsEngines must run the role purge after configuring engines.
+func TestConfigureSecretsEnginesPurgesRoles(t *testing.T) {
+	config := `
+purgeUnmanagedConfig:
+  enabled: true
+  secrets-engine-roles: true
+secrets:
+  - path: aws
+    type: aws
+    configuration:
+      roles:
+        - name: role-1
+          credential_type: iam_user
+`
+	server := &rolePurgeServer{
+		mounts: map[string]string{"aws": "aws"},
+		lists:  map[string][]string{"/v1/aws/roles": {"role-1", "role-2"}},
+	}
+	v := newRolePurgeTestVault(t, server)
+	loadRolePurgeConfigs(t, v, config)
+	v.externalConfig = v.managed
+
+	require.NoError(t, v.configureSecretsEngines(context.Background()))
+	assert.Equal(t, []string{"/v1/aws/roles/role-2"}, server.deleted())
+
+	t.Run("list error", func(t *testing.T) {
+		server := &rolePurgeServer{
+			mounts:   map[string]string{"aws": "aws"},
+			lists:    map[string][]string{"/v1/aws/roles": {"role-1", "role-2"}},
+			failures: map[string]bool{"LIST /v1/aws/roles": true},
+		}
+		v := newRolePurgeTestVault(t, server)
+		loadRolePurgeConfigs(t, v, config)
+		v.externalConfig = v.managed
+
+		err := v.configureSecretsEngines(context.Background())
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "error removing unmanaged secrets engine roles")
+		assert.Empty(t, server.deleted())
+	})
 }
 
 // A malformed role collection in any loaded file must fail the purge before
@@ -360,30 +571,29 @@ func TestRemoveUnmanagedSecretsEngineRolesRejectsMalformedRoles(t *testing.T) {
 
 	for name, roles := range tests {
 		t.Run(name, func(t *testing.T) {
-			v, deletes := newRolePurgeTestVault(t, map[string][]string{
+			server := &rolePurgeServer{mounts: rolePurgeMounts, lists: map[string][]string{
 				"/v1/aws/roles": {"role-1", "role-2"},
 				"/v1/db/roles":  {"app", "old-app"},
-			})
-
-			require.NoError(t, v.LoadConfig("base.yml", parseTestConfig(t, `
+			}}
+			v := newRolePurgeTestVault(t, server)
+			loadRolePurgeConfigs(t, v, `
 purgeUnmanagedConfig:
   enabled: true
+  secrets-engine-roles: true
 secrets:
   - path: db
     type: database
     configuration:
       roles:
         - name: app
-`)))
-			require.NoError(t, v.LoadConfig("other.yml", parseTestConfig(t, `
+`, `
 secrets:
   - path: aws
     type: aws
-    configuration:`+roles)))
-			v.managed = v.managedConfig()
+    configuration:`+roles)
 
 			require.Error(t, v.removeUnmanagedSecretsEngineRoles())
-			assert.Empty(t, deletes())
+			assert.Empty(t, server.deleted())
 		})
 	}
 }

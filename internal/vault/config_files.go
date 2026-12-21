@@ -78,6 +78,7 @@ func (v *vault) managedConfig() *externalConfig {
 
 		purge := config.PurgeUnmanagedConfig
 		managed.PurgeUnmanagedConfig.Enabled = managed.PurgeUnmanagedConfig.Enabled || purge.Enabled
+		managed.PurgeUnmanagedConfig.SecretsEngineRoles = managed.PurgeUnmanagedConfig.SecretsEngineRoles || purge.SecretsEngineRoles
 
 		exclude := &managed.PurgeUnmanagedConfig.Exclude
 		exclude.Audit = exclude.Audit || purge.Exclude.Audit
@@ -87,6 +88,7 @@ func (v *vault) managedConfig() *externalConfig {
 		exclude.Plugins = exclude.Plugins || purge.Exclude.Plugins
 		exclude.Policies = exclude.Policies || purge.Exclude.Policies
 		exclude.Secrets = exclude.Secrets || purge.Exclude.Secrets
+		exclude.SecretsEngineRoles = exclude.SecretsEngineRoles || purge.Exclude.SecretsEngineRoles
 
 		managed.Audit = append(managed.Audit, config.Audit...)
 		managed.Auth = append(managed.Auth, config.Auth...)

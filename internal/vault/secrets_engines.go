@@ -528,18 +528,47 @@ func managedSecretsEngineRoles(secretsEngines []secretEngine) (map[string]map[st
 }
 
 // removeUnmanagedSecretsEngineRoles deletes the roles of managed secrets engines
-// that no config declares anymore, if purgeUnmanagedConfig is enabled.
+// that no config declares anymore. It only runs if purgeUnmanagedConfig has both
+// enabled and secrets-engine-roles set, and neither secrets nor
+// secrets-engine-roles is excluded. An empty list (roles: []) declares no roles,
+// so every role in that collection gets deleted, like the other purges do.
 func (v *vault) removeUnmanagedSecretsEngineRoles() error {
-	if !v.managed.PurgeUnmanagedConfig.Enabled || v.managed.PurgeUnmanagedConfig.Exclude.Secrets {
+	purge := v.managed.PurgeUnmanagedConfig
+	if !purge.Enabled || !purge.SecretsEngineRoles || purge.Exclude.Secrets || purge.Exclude.SecretsEngineRoles {
 		return nil
 	}
 
-	managed, err := managedSecretsEngineRoles(initSecretsEnginesConfig(v.managed.Secrets))
+	secretsEngines := initSecretsEnginesConfig(v.managed.Secrets)
+	managed, err := managedSecretsEngineRoles(secretsEngines)
 	if err != nil {
 		return err
 	}
+	if len(managed) == 0 {
+		return nil
+	}
+
+	// The allowlist is keyed by the type from the config, so check that the
+	// real mount has that type too before listing anything under it. A config
+	// entry colliding with a KV mount at the same path must not delete KV data.
+	configTypes := map[string]string{}
+	for _, secretEngine := range secretsEngines {
+		configTypes[secretEngine.Path] = secretEngine.Type
+	}
+	mounts, err := v.cl.Sys().ListMounts()
+	if err != nil {
+		return errors.Wrap(err, "error reading mounts from vault")
+	}
 
 	for path, configOptions := range managed {
+		mount := mounts[path+"/"]
+		if mount == nil {
+			continue
+		}
+		if mount.Type != configTypes[path] {
+			slog.Warn(fmt.Sprintf("not purging roles of secret engine %s: it's mounted as %q, but configured as %q", path, mount.Type, configTypes[path]))
+			continue
+		}
+
 		for configOption, names := range configOptions {
 			listPath := fmt.Sprintf("%s/%s", path, configOption)
 			secret, err := v.cl.Logical().List(listPath)
