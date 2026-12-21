@@ -87,9 +87,11 @@ func (g *googleKms) decrypt(s []byte) ([]byte, bool, error) {
 }
 
 // Get decrypts the value stored under key. Cloud KMS keeps decrypting with the
-// key version that encrypted the data, so after the key is rotated the value
-// is encrypted again with the new primary version and stored back. Otherwise
-// disabling the old version would make the value unreadable.
+// key version that encrypted the data, so once a read shows that the key was
+// rotated, every stored key is encrypted again with the new primary version.
+// Otherwise disabling the old version would make them unreadable. This needs
+// KMS encrypt and storage write permissions too; without them the read still
+// works, but a warning is logged and the keys stay on the old version.
 func (g *googleKms) Get(ctx context.Context, key string) ([]byte, error) {
 	cipherText, err := g.store.Get(ctx, key)
 	if err != nil {
@@ -104,14 +106,72 @@ func (g *googleKms) Get(ctx context.Context, key string) ([]byte, error) {
 	if !usedPrimary {
 		// The value was read fine, so a failed re-encryption shouldn't fail
 		// the Get, it is tried again the next time.
-		if err := g.Set(ctx, key, plainText); err != nil {
-			slog.Warn(fmt.Sprintf("error re-encrypting key %q with the primary key version: %s", key, err))
-		} else {
-			slog.Info(fmt.Sprintf("re-encrypted key %q with the primary key version", key))
+		if err := g.reencryptAll(ctx); err != nil {
+			slog.Warn(fmt.Sprintf("error re-encrypting stored keys with the primary key version: %s", err))
 		}
 	}
 
 	return plainText, nil
+}
+
+// Keys bank-vaults stores, see internal/vault. The indexed ones are numbered
+// from 0 without gaps.
+var (
+	storedKeys        = []string{"vault-root", "vault-test"}
+	storedIndexedKeys = []string{"vault-unseal-", "vault-recovery-"}
+)
+
+// reencryptAll encrypts every stored key that isn't on the primary key version
+// again with the primary version.
+func (g *googleKms) reencryptAll(ctx context.Context) error {
+	var errs error
+	for _, key := range storedKeys {
+		if _, err := g.reencrypt(ctx, key); err != nil {
+			errs = errors.Append(errs, err)
+		}
+	}
+
+	for _, prefix := range storedIndexedKeys {
+		for i := 0; ; i++ {
+			found, err := g.reencrypt(ctx, fmt.Sprint(prefix, i))
+			if err != nil {
+				errs = errors.Append(errs, err)
+			}
+			if !found {
+				break
+			}
+		}
+	}
+
+	return errs
+}
+
+// reencrypt encrypts the value stored under key again if it wasn't encrypted
+// with the primary key version, and reports whether the key exists.
+func (g *googleKms) reencrypt(ctx context.Context, key string) (bool, error) {
+	cipherText, err := g.store.Get(ctx, key)
+	if err != nil {
+		if kv.IsNotFoundError(err) {
+			return false, nil
+		}
+
+		return false, errors.Wrapf(err, "error getting key %q", key)
+	}
+
+	plainText, usedPrimary, err := g.decrypt(cipherText)
+	if err != nil {
+		return true, errors.Wrapf(err, "error decrypting key %q", key)
+	}
+	if usedPrimary {
+		return true, nil
+	}
+
+	if err := g.Set(ctx, key, plainText); err != nil {
+		return true, errors.Wrapf(err, "error re-encrypting key %q", key)
+	}
+	slog.Info(fmt.Sprintf("re-encrypted key %q with the primary key version", key))
+
+	return true, nil
 }
 
 func (g *googleKms) Set(ctx context.Context, key string, val []byte) error {

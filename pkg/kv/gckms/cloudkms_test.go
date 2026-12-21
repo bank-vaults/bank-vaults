@@ -48,9 +48,10 @@ func (m memStore) Set(_ context.Context, key string, val []byte) error {
 // fakeKMS encrypts by prefixing the plaintext with the key version, like
 // Cloud KMS binds a ciphertext to the version that made it.
 type fakeKMS struct {
-	primary  string
-	disabled map[string]bool
-	encrypts int
+	primary     string
+	disabled    map[string]bool
+	encrypts    int
+	failEncrypt bool
 }
 
 func (f *fakeKMS) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -66,6 +67,10 @@ func (f *fakeKMS) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	switch {
 	case strings.HasSuffix(r.URL.Path, ":encrypt"):
 		f.encrypts++
+		if f.failEncrypt {
+			http.Error(w, `{"error":{"code":403,"message":"permission denied on cryptoKeys.encrypt"}}`, http.StatusForbidden)
+			return
+		}
 		plain, _ := base64.StdEncoding.DecodeString(req.Plaintext)
 		ct := base64.StdEncoding.EncodeToString([]byte(f.primary + ":" + string(plain)))
 		_ = json.NewEncoder(w).Encode(cloudkms.EncryptResponse{Ciphertext: ct})
@@ -149,16 +154,61 @@ func TestGetDoesNotReencryptWithPrimary(t *testing.T) {
 	}
 }
 
-type failingSetStore struct{ memStore }
+func TestGetReencryptsAllStoredKeysAfterKeyRotation(t *testing.T) {
+	ctx := context.Background()
+	fake := &fakeKMS{primary: "1", disabled: map[string]bool{}}
+	store := memStore{}
+	g := newTestKms(t, fake, store)
 
-func (failingSetStore) Set(context.Context, string, []byte) error {
+	keys := []string{"vault-root", "vault-test", "vault-recovery-0", "vault-recovery-1"}
+	for i := range 5 {
+		keys = append(keys, fmt.Sprint("vault-unseal-", i))
+	}
+	for _, key := range keys {
+		if err := g.Set(ctx, key, []byte("s3cr3t-"+key)); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Unseal only reads the threshold of keys, a single read must still
+	// move every stored key to the new primary version.
+	fake.primary = "2"
+	if _, err := g.Get(ctx, "vault-unseal-0"); err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range keys {
+		if string(store[key][:2]) != "2:" {
+			t.Errorf("key %q wasn't re-encrypted with the primary version, stored %q", key, store[key])
+		}
+	}
+
+	fake.disabled["1"] = true
+	for _, key := range keys {
+		got, err := g.Get(ctx, key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(got) != "s3cr3t-"+key {
+			t.Fatalf("got %q, want %q", got, "s3cr3t-"+key)
+		}
+	}
+}
+
+type failingSetStore struct {
+	memStore
+	sets *int
+}
+
+func (s failingSetStore) Set(context.Context, string, []byte) error {
+	*s.sets++
 	return fmt.Errorf("read-only store")
 }
 
-func TestGetReturnsValueWhenReencryptionFails(t *testing.T) {
+func TestGetReturnsValueWhenStoreWriteFails(t *testing.T) {
 	ctx := context.Background()
 	fake := &fakeKMS{primary: "2", disabled: map[string]bool{}}
-	store := failingSetStore{memStore{"vault-root": []byte("1:s3cr3t")}}
+	var sets int
+	store := failingSetStore{memStore{"vault-root": []byte("1:s3cr3t")}, &sets}
 	g := newTestKms(t, fake, store)
 
 	got, err := g.Get(ctx, "vault-root")
@@ -167,5 +217,29 @@ func TestGetReturnsValueWhenReencryptionFails(t *testing.T) {
 	}
 	if string(got) != "s3cr3t" {
 		t.Fatalf("got %q, want %q", got, "s3cr3t")
+	}
+	if sets != 1 {
+		t.Fatalf("got %d writes, want the re-encrypted value to be written once", sets)
+	}
+}
+
+func TestGetReturnsValueWhenEncryptFails(t *testing.T) {
+	ctx := context.Background()
+	fake := &fakeKMS{primary: "2", disabled: map[string]bool{}, failEncrypt: true}
+	store := memStore{"vault-root": []byte("1:s3cr3t")}
+	g := newTestKms(t, fake, store)
+
+	got, err := g.Get(ctx, "vault-root")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != "s3cr3t" {
+		t.Fatalf("got %q, want %q", got, "s3cr3t")
+	}
+	if fake.encrypts != 1 {
+		t.Fatalf("got %d encrypt calls, want 1", fake.encrypts)
+	}
+	if string(store["vault-root"]) != "1:s3cr3t" {
+		t.Fatalf("stored value changed after a failed encrypt: %q", store["vault-root"])
 	}
 }
