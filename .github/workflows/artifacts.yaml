@@ -64,6 +64,8 @@ jobs:
       - name: Set up Cosign
         uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
         if: ${{ inputs.publish }}
+        with:
+          cosign-release: "v3.1.6"
 
       - name: Set image name
         id: image-name
@@ -132,7 +134,7 @@ jobs:
             images+="${tag}@${DIGEST} "
           done
 
-          cosign sign --yes --rekor-url "https://rekor.sigstore.dev/" ${images}
+          cosign sign --yes ${images}
 
       - name: Verify signed image with cosign
         if: ${{ inputs.publish && github.repository_owner == 'bank-vaults' }} # Check if the workflow is called by the same GitHub organization
@@ -142,7 +144,6 @@ jobs:
         run: |
           for tag in ${TAGS[@]}; do
             cosign verify "${tag}@${DIGEST}" \
-              --rekor-url "https://rekor.sigstore.dev/" \
               --certificate-identity "https://github.com/${{ github.repository }}/.github/workflows/artifacts.yaml@${{ github.ref }}" \
               --certificate-oidc-issuer "https://token.actions.githubusercontent.com" | jq
           done
