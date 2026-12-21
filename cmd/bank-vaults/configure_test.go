@@ -289,6 +289,35 @@ func TestProcessBatchesMaxFailuresCountsSealedChecks(t *testing.T) {
 	assert.Equal(t, []string{"load:a.yml", "sealed:error", "sealed:error"}, v.calls)
 }
 
+// Sealed polls at startup don't add up with a failed round once Vault is
+// found unsealed.
+func TestProcessBatchesMaxFailuresUnsealResetsSealedChecks(t *testing.T) {
+	v := &fakeVault{sealedErrs: 1, sealed: []bool{true, true, true}, failing: map[string]bool{"a.yml": true}}
+	opts := daemon(v)
+	opts.maxFailures = 5
+	err := runBatches(v, opts, []*configFile{{Path: "a.yml"}})
+
+	require.NoError(t, err)
+	assert.Equal(t, []string{
+		"load:a.yml", "sealed:error", "sealed:true", "sealed:true", "sealed:true", "sealed:false",
+		"configure:a.yml", "retry:a.yml:1ms",
+	}, v.calls)
+}
+
+// A round where one file succeeds and another fails still counts as failed.
+func TestProcessBatchesMaxFailuresCountsMixedRounds(t *testing.T) {
+	v := &fakeVault{failing: map[string]bool{"a.yml": true}}
+	opts := daemon(v)
+	opts.maxFailures = 2
+	err := runRounds(v, opts,
+		[]*configFile{{Path: "a.yml"}, {Path: "b.yml"}},
+		[]*configFile{{Path: "a.yml"}, {Path: "b.yml"}},
+	)
+
+	require.ErrorIs(t, err, errGaveUp)
+	require.ErrorContains(t, err, "after 2 failed attempts in a row")
+}
+
 // --once ignores --max-failures: every file is applied and the run fails at
 // the end.
 func TestProcessBatchesOnceIgnoresMaxFailures(t *testing.T) {

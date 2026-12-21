@@ -63,6 +63,11 @@ var configureCmd = &cobra.Command{
 		unsealConfig.unsealPeriod = c.GetDuration(cfgUnsealPeriod)
 		vaultConfigFiles := c.GetStringSlice(cfgVaultConfigFile)
 		disableMetrics := c.GetBool(cfgDisableMetrics)
+		maxFailures := c.GetInt(cfgMaxFailures)
+		if maxFailures < 0 {
+			slog.Error(fmt.Sprintf("--%s must not be negative, got %d", cfgMaxFailures, maxFailures))
+			os.Exit(1)
+		}
 
 		store, err := kvStoreForConfig(ctx, c)
 		if err != nil {
@@ -123,7 +128,7 @@ var configureCmd = &cobra.Command{
 		opts := applyOptions{
 			unsealPeriod: unsealConfig.unsealPeriod,
 			fatal:        errorFatal,
-			maxFailures:  c.GetInt(cfgMaxFailures),
+			maxFailures:  maxFailures,
 			// Handle backoff for configuration errors
 			backoff: &backoff.Backoff{
 				Min:    500 * time.Millisecond,
@@ -156,10 +161,10 @@ type applyOptions struct {
 	unsealPeriod time.Duration
 	// fatal stops at the first failed file
 	fatal bool
-	// maxFailures stops the daemon after this many failed attempts in a row:
-	// rounds with a failed file, sealed checks that fail or find Vault sealed.
-	// A round without failures resets the count; 0 keeps retrying forever.
-	// Ignored with --once.
+	// maxFailures stops the daemon after this many failed attempts in a row,
+	// either rounds with a failed file or sealed checks that fail or find Vault
+	// sealed. A round without failures resets the first count, finding Vault
+	// unsealed the second; 0 keeps retrying forever. Ignored with --once.
 	maxFailures int
 	backoff     *backoff.Backoff
 	// retry re-queues the failed files of a round after delay; nil with
@@ -169,24 +174,36 @@ type applyOptions struct {
 
 var errGaveUp = errors.New("giving up configuring vault")
 
-// failureLimit counts the failed attempts in a row; max 0 means no limit.
+// failureLimit counts the failed rounds and the failed sealed checks in a row,
+// separately, so that sealed polls during startup don't add up with a later
+// failed round; max 0 means no limit.
 type failureLimit struct {
-	max   int
-	count int
+	max    int
+	rounds int
+	checks int
 }
 
-// fail records a failed attempt and returns an errGaveUp error once the limit
-// is reached.
-func (l *failureLimit) fail(err error) error {
-	if l.max <= 0 {
-		return nil
-	}
-	l.count++
-	if l.count < l.max {
+// failRound records a round with a failed file and returns an errGaveUp error
+// once the limit is reached.
+func (l *failureLimit) failRound(err error) error {
+	l.rounds++
+
+	return l.check(l.rounds, err)
+}
+
+// failCheck records a sealed check that failed or found Vault sealed.
+func (l *failureLimit) failCheck(err error) error {
+	l.checks++
+
+	return l.check(l.checks, err)
+}
+
+func (l *failureLimit) check(count int, err error) error {
+	if l.max <= 0 || count < l.max {
 		return nil
 	}
 
-	return fmt.Errorf("%w after %d failed attempts in a row: %w", errGaveUp, l.count, err)
+	return fmt.Errorf("%w after %d failed attempts in a row: %w", errGaveUp, count, err)
 }
 
 // processBatches loads every file of a batch, with the batches already queued,
@@ -251,7 +268,7 @@ func processBatches(ctx context.Context, v configurer, configurations <-chan []*
 		}
 
 		if len(failedPaths) == 0 {
-			limit.count = 0
+			limit.rounds = 0
 
 			continue
 		}
@@ -260,7 +277,7 @@ func processBatches(ctx context.Context, v configurer, configurations <-chan []*
 
 			continue
 		}
-		if err := limit.fail(lastErr); err != nil {
+		if err := limit.failRound(lastErr); err != nil {
 			return err
 		}
 		// Failed configuration handler - Increase the backoff sleep
@@ -275,14 +292,14 @@ func processBatches(ctx context.Context, v configurer, configurations <-chan []*
 }
 
 // applyConfig waits for Vault to be unsealed, then configures the file. Every
-// failed or sealed check counts against the limit.
+// failed or sealed check counts against the limit until Vault is unsealed.
 func applyConfig(ctx context.Context, v configurer, path string, unsealPeriod time.Duration, limit *failureLimit) error {
 	slog.Info(fmt.Sprintf("applying config file: %s", path))
 	for {
 		slog.Info("checking if vault is sealed...")
 		sealed, err := v.Sealed()
 		if err != nil {
-			if gaveUp := limit.fail(fmt.Errorf("error checking if vault is sealed: %w", err)); gaveUp != nil {
+			if gaveUp := limit.failCheck(fmt.Errorf("error checking if vault is sealed: %w", err)); gaveUp != nil {
 				return gaveUp
 			}
 			slog.Error(fmt.Sprintf("error checking if vault is sealed: %s, waiting %s before trying again...", err.Error(), unsealPeriod))
@@ -293,7 +310,7 @@ func applyConfig(ctx context.Context, v configurer, path string, unsealPeriod ti
 
 		// If vault is sealed, we stop here and wait another unsealPeriod
 		if sealed {
-			if gaveUp := limit.fail(errors.New("vault is sealed")); gaveUp != nil {
+			if gaveUp := limit.failCheck(errors.New("vault is sealed")); gaveUp != nil {
 				return gaveUp
 			}
 			slog.Info(fmt.Sprintf("vault is sealed, waiting %s before trying again...", unsealPeriod))
@@ -302,6 +319,7 @@ func applyConfig(ctx context.Context, v configurer, path string, unsealPeriod ti
 			continue
 		}
 		slog.Info("vault is unsealed, configuring...")
+		limit.checks = 0
 
 		return v.Configure(ctx, path)
 	}
@@ -414,7 +432,7 @@ func init() {
 	configBoolVar(configureCmd, cfgFatal, false, "Make configuration errors fatal to the configurator")
 	configStringSliceVar(configureCmd, cfgVaultConfigFile, []string{internalVault.DefaultConfigFile}, "The filename of the YAML/JSON Vault configuration")
 	configBoolVar(configureCmd, cfgDisableMetrics, false, "Disable configurer metrics")
-	configIntVar(configureCmd, cfgMaxFailures, 0, "Exit with an error after this many failed attempts in a row to apply the configuration, counting failed rounds and failed or sealed Vault checks, so the failure shows on the pod (0 retries forever, ignored with --once)")
+	configIntVar(configureCmd, cfgMaxFailures, 0, "Exit with an error after this many failed attempts in a row (0 retries forever, ignored with --once). Sealed Vault checks count too, so keep it above the polls a slow unseal takes")
 
 	rootCmd.AddCommand(configureCmd)
 }
