@@ -52,6 +52,9 @@ type fakeKMS struct {
 	disabled    map[string]bool
 	encrypts    int
 	failEncrypt bool
+	// staleVersion, if set, is used by encrypt instead of the primary, like
+	// right after a rotation while the change is still propagating.
+	staleVersion string
 }
 
 func (f *fakeKMS) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -72,7 +75,11 @@ func (f *fakeKMS) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		plain, _ := base64.StdEncoding.DecodeString(req.Plaintext)
-		ct := base64.StdEncoding.EncodeToString([]byte(f.primary + ":" + string(plain)))
+		version := f.primary
+		if f.staleVersion != "" {
+			version = f.staleVersion
+		}
+		ct := base64.StdEncoding.EncodeToString([]byte(version + ":" + string(plain)))
 		_ = json.NewEncoder(w).Encode(cloudkms.EncryptResponse{Ciphertext: ct})
 	case strings.HasSuffix(r.URL.Path, ":decrypt"):
 		ct, _ := base64.StdEncoding.DecodeString(req.Ciphertext)
@@ -241,5 +248,119 @@ func TestGetReturnsValueWhenEncryptFails(t *testing.T) {
 	}
 	if string(store["vault-root"]) != "1:s3cr3t" {
 		t.Fatalf("stored value changed after a failed encrypt: %q", store["vault-root"])
+	}
+}
+
+// flakyStore fails the first Get or Set of the given keys.
+type flakyStore struct {
+	memStore
+	failGet map[string]int
+	failSet map[string]int
+}
+
+func (s flakyStore) Get(ctx context.Context, key string) ([]byte, error) {
+	if s.failGet[key] > 0 {
+		s.failGet[key]--
+		return nil, fmt.Errorf("storage unavailable")
+	}
+	return s.memStore.Get(ctx, key)
+}
+
+func (s flakyStore) Set(ctx context.Context, key string, val []byte) error {
+	if s.failSet[key] > 0 {
+		s.failSet[key]--
+		return fmt.Errorf("storage unavailable")
+	}
+	return s.memStore.Set(ctx, key, val)
+}
+
+func storedOnOldVersion(store memStore, keys []string) []string {
+	var old []string
+	for _, key := range keys {
+		if !strings.HasPrefix(string(store[key]), "2:") {
+			old = append(old, key)
+		}
+	}
+	return old
+}
+
+// A pass that partly fails leaves the key that was read on the old version,
+// so reading it again finishes the job.
+func TestGetRetriesPartlyFailedPass(t *testing.T) {
+	ctx := context.Background()
+	keys := []string{"vault-root", "vault-test", "vault-unseal-0", "vault-unseal-1", "vault-unseal-2", "vault-recovery-0"}
+	mem := memStore{}
+	for _, key := range keys {
+		mem[key] = []byte("1:s3cr3t-" + key)
+	}
+	store := flakyStore{mem, map[string]int{"vault-unseal-1": 1}, map[string]int{"vault-test": 1}}
+	fake := &fakeKMS{primary: "2", disabled: map[string]bool{}}
+	g := newTestKms(t, fake, store)
+
+	got, err := g.Get(ctx, "vault-root")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != "s3cr3t-vault-root" {
+		t.Fatalf("got %q, want %q", got, "s3cr3t-vault-root")
+	}
+	old := storedOnOldVersion(mem, keys)
+	want := []string{"vault-root", "vault-test", "vault-unseal-1"}
+	if strings.Join(old, ",") != strings.Join(want, ",") {
+		t.Fatalf("keys on the old version after the first pass: %v, want %v", old, want)
+	}
+
+	if _, err := g.Get(ctx, "vault-root"); err != nil {
+		t.Fatal(err)
+	}
+	if old := storedOnOldVersion(mem, keys); len(old) > 0 {
+		t.Fatalf("keys still on the old version after the second pass: %v", old)
+	}
+}
+
+// A store that keeps failing doesn't make the walk over indexed keys endless.
+func TestGetStopsAfterRepeatedStoreErrors(t *testing.T) {
+	ctx := context.Background()
+	mem := memStore{"vault-root": []byte("1:s3cr3t")}
+	failGet := map[string]int{}
+	for _, prefix := range storedIndexedKeys {
+		for i := range 100 {
+			failGet[fmt.Sprint(prefix, i)] = 1
+		}
+	}
+	g := newTestKms(t, &fakeKMS{primary: "2", disabled: map[string]bool{}}, flakyStore{mem, failGet, nil})
+
+	if _, err := g.Get(ctx, "vault-root"); err != nil {
+		t.Fatal(err)
+	}
+	if string(mem["vault-root"]) != "1:s3cr3t" {
+		t.Fatalf("read key was moved although other keys failed: %q", mem["vault-root"])
+	}
+	if failGet["vault-unseal-"+fmt.Sprint(maxIndexedKeyErrors)] != 1 {
+		t.Fatalf("walk didn't stop after %d store errors", maxIndexedKeyErrors)
+	}
+}
+
+// Right after a rotation Encrypt can still use the old version. The value
+// must not be stored or logged as moved then.
+func TestGetKeepsValueWhenEncryptUsesStaleVersion(t *testing.T) {
+	ctx := context.Background()
+	mem := memStore{"vault-root": []byte("1:s3cr3t"), "vault-unseal-0": []byte("1:u0")}
+	fake := &fakeKMS{primary: "2", disabled: map[string]bool{}, staleVersion: "1"}
+	g := newTestKms(t, fake, mem)
+
+	if _, err := g.Get(ctx, "vault-root"); err != nil {
+		t.Fatal(err)
+	}
+	if string(mem["vault-unseal-0"]) != "1:u0" || string(mem["vault-root"]) != "1:s3cr3t" {
+		t.Fatalf("stored values changed: %q, %q", mem["vault-unseal-0"], mem["vault-root"])
+	}
+
+	fake.staleVersion = ""
+	if _, err := g.Get(ctx, "vault-root"); err != nil {
+		t.Fatal(err)
+	}
+	if old := storedOnOldVersion(mem, []string{"vault-root", "vault-unseal-0"}); len(old) > 0 {
+		t.Fatalf("keys still on the old version: %v", old)
 	}
 }
