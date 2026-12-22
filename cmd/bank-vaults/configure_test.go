@@ -302,6 +302,20 @@ func TestProcessBatchesMaxFailuresUnsealResetsSealedChecks(t *testing.T) {
 		"load:a.yml", "sealed:error", "sealed:true", "sealed:true", "sealed:true", "sealed:false",
 		"configure:a.yml", "retry:a.yml:1ms",
 	}, v.calls)
+
+	// Each file finds Vault sealed once: without the reset the second sealed
+	// poll would reach the limit.
+	v = &fakeVault{sealed: []bool{true, false, true, false}}
+	opts = daemon(v)
+	opts.maxFailures = 2
+	err = runBatches(v, opts, []*configFile{{Path: "a.yml"}, {Path: "b.yml"}})
+
+	require.NoError(t, err)
+	assert.Equal(t, []string{
+		"load:a.yml", "load:b.yml",
+		"sealed:true", "sealed:false", "configure:a.yml",
+		"sealed:true", "sealed:false", "configure:b.yml",
+	}, v.calls)
 }
 
 // A round where one file succeeds and another fails still counts as failed.
