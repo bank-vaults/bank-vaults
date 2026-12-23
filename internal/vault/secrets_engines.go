@@ -481,50 +481,92 @@ var purgeableSecretsEngineConfigOptions = map[string][]string{
 }
 
 // managedSecretsEngineRoles returns, for every secrets engine path, the names
-// declared under each purgeable configuration option. An option that no config
-// declares for a path isn't returned, so its entries are never purged. Any
-// malformed entry fails the whole inventory, so nothing is deleted based on it.
-func managedSecretsEngineRoles(secretsEngines []secretEngine) (map[string]map[string]map[string]bool, error) {
-	managed := map[string]map[string]map[string]bool{}
+// declared under each purgeable configuration option. The options are looked up
+// by the real type of the mount, never by the type in the config. A path is
+// skipped when it isn't mounted, or when any config entry for it has a type
+// (or no type) that differs from the real mount, so a mismatch can never get
+// something deleted. An option that no config declares for a path isn't
+// returned, so its entries are never purged. Names are lower-cased, since some
+// engines (Azure, Kubernetes) store them that way. Any malformed entry fails
+// the whole inventory, so nothing is deleted based on it.
+func managedSecretsEngineRoles(secretsEngines []secretEngine, mounts map[string]*api.MountOutput) (map[string]map[string]map[string]bool, error) {
+	entriesByPath := map[string][]secretEngine{}
+	var paths []string
 	for _, secretEngine := range secretsEngines {
-		for _, configOption := range purgeableSecretsEngineConfigOptions[secretEngine.Type] {
-			configData, ok := secretEngine.Configuration[configOption]
-			if !ok {
-				continue
-			}
+		if _, ok := entriesByPath[secretEngine.Path]; !ok {
+			paths = append(paths, secretEngine.Path)
+		}
+		entriesByPath[secretEngine.Path] = append(entriesByPath[secretEngine.Path], secretEngine)
+	}
 
-			entries, err := cast.ToSliceE(configData)
-			if err != nil {
-				return nil, errors.Wrapf(err, "error parsing %s/%s", secretEngine.Path, configOption)
-			}
+	managed := map[string]map[string]map[string]bool{}
+	for _, path := range paths {
+		mount := mounts[path+"/"]
+		if mount == nil {
+			continue
+		}
+		configOptions := purgeableSecretsEngineConfigOptions[mount.Type]
+		if len(configOptions) == 0 {
+			continue
+		}
 
-			names := map[string]bool{}
-			for _, entry := range entries {
-				entryData, err := cast.ToStringMapE(entry)
+		entries := entriesByPath[path]
+		if i := slices.IndexFunc(entries, func(e secretEngine) bool { return e.Type != mount.Type }); i >= 0 {
+			slog.Warn(fmt.Sprintf("not purging roles of secret engine %s: it's mounted as %q, but a config entry has type %q", path, mount.Type, entries[i].Type))
+			continue
+		}
+
+		for _, secretEngine := range entries {
+			for _, configOption := range configOptions {
+				configData, ok := secretEngine.Configuration[configOption]
+				if !ok {
+					continue
+				}
+
+				names, err := secretsEngineRoleNames(path, configOption, configData)
 				if err != nil {
-					return nil, errors.Wrapf(err, "error parsing %s/%s entry", secretEngine.Path, configOption)
+					return nil, err
 				}
-				name, err := cast.ToStringE(entryData["name"])
-				if err != nil {
-					return nil, errors.Wrapf(err, "error parsing name of %s/%s entry", secretEngine.Path, configOption)
-				}
-				if name == "" {
-					return nil, errors.Errorf("missing name in %s/%s entry", secretEngine.Path, configOption)
-				}
-				names[name] = true
-			}
 
-			if managed[secretEngine.Path] == nil {
-				managed[secretEngine.Path] = map[string]map[string]bool{}
+				if managed[path] == nil {
+					managed[path] = map[string]map[string]bool{}
+				}
+				if managed[path][configOption] == nil {
+					managed[path][configOption] = map[string]bool{}
+				}
+				maps.Copy(managed[path][configOption], names)
 			}
-			if managed[secretEngine.Path][configOption] == nil {
-				managed[secretEngine.Path][configOption] = map[string]bool{}
-			}
-			maps.Copy(managed[secretEngine.Path][configOption], names)
 		}
 	}
 
 	return managed, nil
+}
+
+// secretsEngineRoleNames returns the lower-cased names declared in one
+// configuration collection, failing on any malformed or unnamed entry.
+func secretsEngineRoleNames(path, configOption string, configData any) (map[string]bool, error) {
+	entries, err := cast.ToSliceE(configData)
+	if err != nil {
+		return nil, errors.Wrapf(err, "error parsing %s/%s", path, configOption)
+	}
+
+	names := map[string]bool{}
+	for _, entry := range entries {
+		entryData, err := cast.ToStringMapE(entry)
+		if err != nil {
+			return nil, errors.Wrapf(err, "error parsing %s/%s entry", path, configOption)
+		}
+		name, err := cast.ToStringE(entryData["name"])
+		if err != nil {
+			return nil, errors.Wrapf(err, "error parsing name of %s/%s entry", path, configOption)
+		}
+		if name == "" {
+			return nil, errors.Errorf("missing name in %s/%s entry", path, configOption)
+		}
+		names[strings.ToLower(name)] = true
+	}
+
+	return names, nil
 }
 
 // removeUnmanagedSecretsEngineRoles deletes the roles of managed secrets engines
@@ -532,6 +574,7 @@ func managedSecretsEngineRoles(secretsEngines []secretEngine) (map[string]map[st
 // enabled and secrets-engine-roles set, and neither secrets nor
 // secrets-engine-roles is excluded. An empty list (roles: []) declares no roles,
 // so every role in that collection gets deleted, like the other purges do.
+// Names are compared case-insensitively.
 func (v *vault) removeUnmanagedSecretsEngineRoles() error {
 	purge := v.managed.PurgeUnmanagedConfig
 	if !purge.Enabled || !purge.SecretsEngineRoles || purge.Exclude.Secrets || purge.Exclude.SecretsEngineRoles {
@@ -539,36 +582,21 @@ func (v *vault) removeUnmanagedSecretsEngineRoles() error {
 	}
 
 	secretsEngines := initSecretsEnginesConfig(v.managed.Secrets)
-	managed, err := managedSecretsEngineRoles(secretsEngines)
-	if err != nil {
-		return err
-	}
-	if len(managed) == 0 {
+	if len(secretsEngines) == 0 {
 		return nil
 	}
 
-	// The allowlist is keyed by the type from the config, so check that the
-	// real mount has that type too before listing anything under it. A config
-	// entry colliding with a KV mount at the same path must not delete KV data.
-	configTypes := map[string]string{}
-	for _, secretEngine := range secretsEngines {
-		configTypes[secretEngine.Path] = secretEngine.Type
-	}
 	mounts, err := v.cl.Sys().ListMounts()
 	if err != nil {
 		return errors.Wrap(err, "error reading mounts from vault")
 	}
 
-	for path, configOptions := range managed {
-		mount := mounts[path+"/"]
-		if mount == nil {
-			continue
-		}
-		if mount.Type != configTypes[path] {
-			slog.Warn(fmt.Sprintf("not purging roles of secret engine %s: it's mounted as %q, but configured as %q", path, mount.Type, configTypes[path]))
-			continue
-		}
+	managed, err := managedSecretsEngineRoles(secretsEngines, mounts)
+	if err != nil {
+		return err
+	}
 
+	for path, configOptions := range managed {
 		for configOption, names := range configOptions {
 			listPath := fmt.Sprintf("%s/%s", path, configOption)
 			secret, err := v.cl.Logical().List(listPath)
@@ -580,7 +608,7 @@ func (v *vault) removeUnmanagedSecretsEngineRoles() error {
 			}
 
 			for _, key := range cast.ToStringSlice(secret.Data["keys"]) {
-				if key == "" || strings.HasSuffix(key, "/") || names[key] {
+				if key == "" || strings.HasSuffix(key, "/") || names[strings.ToLower(key)] {
 					continue
 				}
 

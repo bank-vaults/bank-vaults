@@ -597,3 +597,96 @@ secrets:
 		})
 	}
 }
+
+// The allowlist follows the real mount type, and a path is skipped if any
+// config entry for it has another type, whichever order the entries come in.
+func TestRemoveUnmanagedSecretsEngineRolesMixedEntryTypes(t *testing.T) {
+	database := `
+  - path: secret
+    type: database
+    configuration:
+      roles:
+        - name: declared
+`
+	kv := `
+  - path: secret
+    type: kv
+    options:
+      version: 1
+`
+	base := `
+purgeUnmanagedConfig:
+  enabled: true
+  secrets-engine-roles: true
+secrets:`
+
+	tests := map[string]string{
+		"database entry first": base + database + kv,
+		"kv entry first":       base + kv + database,
+	}
+
+	for name, config := range tests {
+		t.Run(name, func(t *testing.T) {
+			server := &rolePurgeServer{mounts: rolePurgeMounts, lists: map[string][]string{
+				"/v1/secret/roles": {"declared", "user-data"},
+			}}
+			v := newRolePurgeTestVault(t, server)
+			loadRolePurgeConfigs(t, v, config)
+
+			require.NoError(t, v.removeUnmanagedSecretsEngineRoles())
+			assert.Empty(t, server.deleted())
+			assert.NotContains(t, server.listed(), "/v1/secret/roles")
+		})
+	}
+}
+
+// Roles declared in an entry without a type must not be deleted because
+// another entry for the same path has one, so the path is skipped.
+func TestRemoveUnmanagedSecretsEngineRolesEntryWithoutType(t *testing.T) {
+	server := &rolePurgeServer{mounts: rolePurgeMounts, lists: map[string][]string{
+		"/v1/aws/roles": {"role-1", "role-2"},
+	}}
+	v := newRolePurgeTestVault(t, server)
+	loadRolePurgeConfigs(t, v, `
+purgeUnmanagedConfig:
+  enabled: true
+  secrets-engine-roles: true
+secrets:
+  - path: aws
+    configuration:
+      roles:
+        - name: role-2
+  - path: aws
+    type: aws
+    configuration:
+      roles:
+        - name: role-1
+`)
+
+	require.NoError(t, v.removeUnmanagedSecretsEngineRoles())
+	assert.Empty(t, server.deleted())
+}
+
+// Azure and Kubernetes store role names in lower case, so a declared MyApp
+// comes back as myapp and must not be deleted.
+func TestRemoveUnmanagedSecretsEngineRolesIgnoresCase(t *testing.T) {
+	server := &rolePurgeServer{
+		mounts: map[string]string{"kubernetes": "kubernetes"},
+		lists:  map[string][]string{"/v1/kubernetes/roles": {"myapp", "other"}},
+	}
+	v := newRolePurgeTestVault(t, server)
+	loadRolePurgeConfigs(t, v, `
+purgeUnmanagedConfig:
+  enabled: true
+  secrets-engine-roles: true
+secrets:
+  - path: kubernetes
+    type: kubernetes
+    configuration:
+      roles:
+        - name: MyApp
+`)
+
+	require.NoError(t, v.removeUnmanagedSecretsEngineRoles())
+	assert.Equal(t, []string{"/v1/kubernetes/roles/other"}, server.deleted())
+}
