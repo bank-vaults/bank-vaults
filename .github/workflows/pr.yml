@@ -1,7 +1,7 @@
 name: PR
 
 on:
-  pull_request_target:
+  pull_request:
     types:
       - opened
       - edited
@@ -12,5 +12,4 @@ jobs:
   common:
     uses: bank-vaults/.github/.github/workflows/_pr-common.yml@main
     permissions:
-      pull-requests: write
-      issues: write
+      pull-requests: read
