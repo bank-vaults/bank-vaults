@@ -41,7 +41,7 @@ type ociStorage struct {
 func New(namespace, bucket, prefix string) (kv.Service, error) {
 	client, err := objectstorage.NewObjectStorageClientWithConfigurationProvider(common.DefaultConfigProvider())
 	if err != nil {
-		slog.Error(fmt.Sprintf("error creating oracle object storage client: %s", err.Error()))
+		return nil, errors.Wrapf(err, "error creating oracle object storage client")
 	}
 
 	return &ociStorage{client: &client, namespace: namespace, bucket: bucket, prefix: prefix}, nil
