@@ -44,13 +44,15 @@ func New(ctx context.Context, bucket, prefix string) (kv.Service, error) {
 func (g *gcsStorage) Set(ctx context.Context, key string, val []byte) error {
 	n := objectNameWithPrefix(g.prefix, key)
 	w := g.cl.Bucket(g.bucket).Object(n).NewWriter(ctx)
-	defer func() {
-		if err := w.Close(); err != nil {
-			print(err)
-		}
-	}()
 
 	if _, err := w.Write(val); err != nil {
+		_ = w.Close()
+
+		return errors.Wrapf(err, "error writing key '%s' to gcs bucket '%s'", n, g.bucket)
+	}
+
+	// The upload only finishes on Close, which reports whether it failed
+	if err := w.Close(); err != nil {
 		return errors.Wrapf(err, "error writing key '%s' to gcs bucket '%s'", n, g.bucket)
 	}
 
