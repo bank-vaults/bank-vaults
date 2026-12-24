@@ -466,6 +466,164 @@ func (v *vault) removeUnmanagedSecretsEngines(unmanagedSecretsEngines map[string
 	return nil
 }
 
+// purgeableSecretsEngineConfigOptions maps the secrets engine types whose
+// configuration collections the purge lists and deletes by name. Other engine
+// types (KV, plugins) and options are left alone, since the generic writer can
+// put ordinary data or keys there and deleting it would destroy data.
+var purgeableSecretsEngineConfigOptions = map[string][]string{
+	"aws":        {"roles"},
+	"azure":      {"roles"},
+	"consul":     {"roles"},
+	"database":   {"roles", "static-roles"},
+	"kubernetes": {"roles"},
+	"pki":        {"roles"},
+	"ssh":        {"roles"},
+}
+
+// managedSecretsEngineRoles returns, for every secrets engine path, the names
+// declared under each purgeable configuration option. The options are looked up
+// by the real type of the mount, never by the type in the config. A path is
+// skipped when it isn't mounted, or when any config entry for it has a type
+// (or no type) that differs from the real mount, so a mismatch can never get
+// something deleted. An option that no config declares for a path isn't
+// returned, so its entries are never purged. Names are lower-cased, since some
+// engines (Azure, Kubernetes) store them that way. Any malformed entry fails
+// the whole inventory, so nothing is deleted based on it.
+func managedSecretsEngineRoles(secretsEngines []secretEngine, mounts map[string]*api.MountOutput) (map[string]map[string]map[string]bool, error) {
+	entriesByPath := map[string][]secretEngine{}
+	var paths []string
+	for _, secretEngine := range secretsEngines {
+		if _, ok := entriesByPath[secretEngine.Path]; !ok {
+			paths = append(paths, secretEngine.Path)
+		}
+		entriesByPath[secretEngine.Path] = append(entriesByPath[secretEngine.Path], secretEngine)
+	}
+
+	managed := map[string]map[string]map[string]bool{}
+	for _, path := range paths {
+		mount := mounts[path+"/"]
+		if mount == nil {
+			continue
+		}
+		configOptions := purgeableSecretsEngineConfigOptions[mount.Type]
+		if len(configOptions) == 0 {
+			continue
+		}
+
+		entries := entriesByPath[path]
+		if i := slices.IndexFunc(entries, func(e secretEngine) bool { return e.Type != mount.Type }); i >= 0 {
+			slog.Warn(fmt.Sprintf("not purging roles of secret engine %s: it's mounted as %q, but a config entry has type %q", path, mount.Type, entries[i].Type))
+			continue
+		}
+
+		for _, secretEngine := range entries {
+			for _, configOption := range configOptions {
+				configData, ok := secretEngine.Configuration[configOption]
+				if !ok {
+					continue
+				}
+
+				names, err := secretsEngineRoleNames(path, configOption, configData)
+				if err != nil {
+					return nil, err
+				}
+
+				if managed[path] == nil {
+					managed[path] = map[string]map[string]bool{}
+				}
+				if managed[path][configOption] == nil {
+					managed[path][configOption] = map[string]bool{}
+				}
+				maps.Copy(managed[path][configOption], names)
+			}
+		}
+	}
+
+	return managed, nil
+}
+
+// secretsEngineRoleNames returns the lower-cased names declared in one
+// configuration collection, failing on any malformed or unnamed entry.
+func secretsEngineRoleNames(path, configOption string, configData any) (map[string]bool, error) {
+	entries, err := cast.ToSliceE(configData)
+	if err != nil {
+		return nil, errors.Wrapf(err, "error parsing %s/%s", path, configOption)
+	}
+
+	names := map[string]bool{}
+	for _, entry := range entries {
+		entryData, err := cast.ToStringMapE(entry)
+		if err != nil {
+			return nil, errors.Wrapf(err, "error parsing %s/%s entry", path, configOption)
+		}
+		name, err := cast.ToStringE(entryData["name"])
+		if err != nil {
+			return nil, errors.Wrapf(err, "error parsing name of %s/%s entry", path, configOption)
+		}
+		if name == "" {
+			return nil, errors.Errorf("missing name in %s/%s entry", path, configOption)
+		}
+		names[strings.ToLower(name)] = true
+	}
+
+	return names, nil
+}
+
+// removeUnmanagedSecretsEngineRoles deletes the roles of managed secrets engines
+// that no config declares anymore. It only runs if purgeUnmanagedConfig has both
+// enabled and secrets-engine-roles set, and neither secrets nor
+// secrets-engine-roles is excluded. An empty list (roles: []) declares no roles,
+// so every role in that collection gets deleted, like the other purges do.
+// Names are compared case-insensitively.
+func (v *vault) removeUnmanagedSecretsEngineRoles() error {
+	purge := v.managed.PurgeUnmanagedConfig
+	if !purge.Enabled || !purge.SecretsEngineRoles || purge.Exclude.Secrets || purge.Exclude.SecretsEngineRoles {
+		return nil
+	}
+
+	secretsEngines := initSecretsEnginesConfig(v.managed.Secrets)
+	if len(secretsEngines) == 0 {
+		return nil
+	}
+
+	mounts, err := v.cl.Sys().ListMounts()
+	if err != nil {
+		return errors.Wrap(err, "error reading mounts from vault")
+	}
+
+	managed, err := managedSecretsEngineRoles(secretsEngines, mounts)
+	if err != nil {
+		return err
+	}
+
+	for path, configOptions := range managed {
+		for configOption, names := range configOptions {
+			listPath := fmt.Sprintf("%s/%s", path, configOption)
+			secret, err := v.cl.Logical().List(listPath)
+			if err != nil {
+				return errors.Wrapf(err, "error listing %s", listPath)
+			}
+			if secret == nil || secret.Data == nil {
+				continue
+			}
+
+			for _, key := range cast.ToStringSlice(secret.Data["keys"]) {
+				if key == "" || strings.HasSuffix(key, "/") || names[strings.ToLower(key)] {
+					continue
+				}
+
+				rolePath := fmt.Sprintf("%s/%s", listPath, key)
+				slog.Info(fmt.Sprintf("removing unmanaged secret engine config %s", rolePath))
+				if _, err := v.cl.Logical().Delete(rolePath); err != nil {
+					return errors.Wrapf(err, "error removing %s from vault", rolePath)
+				}
+			}
+		}
+	}
+
+	return nil
+}
+
 func (v *vault) configureSecretsEngines(ctx context.Context) error {
 	auths, err := v.cl.Sys().ListAuth()
 	if err != nil {
@@ -480,6 +638,10 @@ func (v *vault) configureSecretsEngines(ctx context.Context) error {
 
 	if err := v.removeUnmanagedSecretsEngines(unmanagedSecretsEngines); err != nil {
 		return errors.Wrap(err, "error removing secrets engines")
+	}
+
+	if err := v.removeUnmanagedSecretsEngineRoles(); err != nil {
+		return errors.Wrap(err, "error removing unmanaged secrets engine roles")
 	}
 
 	return nil

@@ -76,7 +76,10 @@ type Config struct {
 
 type purgeUnmanagedConfig struct {
 	Enabled bool `mapstructure:"enabled"`
-	Exclude struct {
+	// SecretsEngineRoles opts in to purging undeclared roles of managed
+	// secrets engines. It's off by default and needs Enabled as well.
+	SecretsEngineRoles bool `mapstructure:"secrets-engine-roles"`
+	Exclude            struct {
 		Audit        bool `mapstructure:"audit"`
 		Auth         bool `mapstructure:"auth"`
 		Groups       bool `mapstructure:"groups"`
@@ -84,6 +87,9 @@ type purgeUnmanagedConfig struct {
 		Plugins      bool `mapstructure:"plugins"`
 		Policies     bool `mapstructure:"policies"`
 		Secrets      bool `mapstructure:"secrets"`
+		// SecretsEngineRoles keeps undeclared secrets engine roles even if
+		// the purge of them is switched on in another config file.
+		SecretsEngineRoles bool `mapstructure:"secrets-engine-roles"`
 	} `mapstructure:"exclude"`
 }
 
