@@ -16,6 +16,8 @@ package main
 
 import (
 	"context"
+	"fmt"
+	"log/slog"
 	"os"
 
 	"emperror.dev/errors"
@@ -158,6 +160,9 @@ func kvStoreForConfig(ctx context.Context, cfg *viper.Viper) (kv.Service, error)
 				kmsKeyID = kmsKeyIDs[i]
 			} else {
 				kmsKeyID = ""
+			}
+			if s3SSEAlgos[i] == awskms.SseAES256 && i < len(kmsKeyIDs) && kmsKeyIDs[i] != "" {
+				slog.Warn(fmt.Sprintf("the KMS key is ignored for S3 bucket %s because its SSE algorithm is AES256, anyone who can read the bucket can read the stored root token and keys: to use the KMS key, set the SSE algorithm to aws:kms and re-encrypt the existing objects", s3Buckets[i]))
 			}
 			s3Service, err := s3.New(
 				ctx,
