@@ -19,6 +19,8 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"sync"
 	"testing"
 
@@ -419,4 +421,55 @@ func TestHandleKVSecret_MissingDataSegmentRejectsMaxVersions(t *testing.T) {
 	err := v.handleKVSecret(context.Background(), secret)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "cannot derive metadata path")
+}
+
+// The keys of a Kubernetes secret are the keys of a KV v1 secret, and are
+// wrapped in "data" for KV v2.
+func TestHandleKVSecret_SecretKeyRef(t *testing.T) {
+	k8s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		responses := map[string]string{
+			"/api":    `{"kind": "APIVersions", "versions": ["v1"]}`,
+			"/apis":   `{"kind": "APIGroupList", "apiVersion": "v1", "groups": []}`,
+			"/api/v1": `{"kind": "APIResourceList", "groupVersion": "v1", "resources": [{"name": "secrets", "namespaced": true, "kind": "Secret", "verbs": ["get"]}]}`,
+			"/api/v1/namespaces/default/secrets/creds": `{"kind": "Secret", "apiVersion": "v1", "metadata": {"name": "creds"}, "data": {"password": "aHVudGVyMg=="}}`,
+		}
+		w.Header().Set("Content-Type", "application/json")
+		if _, ok := responses[r.URL.Path]; !ok {
+			w.WriteHeader(http.StatusNotFound)
+		}
+		w.Write([]byte(responses[r.URL.Path])) //nolint:errcheck
+	}))
+	defer k8s.Close()
+
+	kubeconfig := filepath.Join(t.TempDir(), "kubeconfig")
+	require.NoError(t, os.WriteFile(kubeconfig, []byte(`{"clusters": [{"name": "test", "cluster": {"server": "`+k8s.URL+`"}}], "contexts": [{"name": "test", "context": {"cluster": "test"}}], "current-context": "test"}`), 0o600))
+	t.Setenv("KUBECONFIG", kubeconfig)
+	t.Setenv("NAMESPACE", "default")
+
+	engines := []secretEngine{
+		{Path: "legacy", Type: "kv", Options: map[string]string{"version": "1"}},
+		{Path: "secret", Type: "kv", Options: map[string]string{"version": "2"}},
+	}
+
+	tests := map[string]map[string]any{
+		"legacy/app":      {"password": "hunter2"},
+		"secret/data/app": {"data": map[string]any{"password": "hunter2"}},
+	}
+
+	for path, expected := range tests {
+		t.Run(path, func(t *testing.T) {
+			srv, writes, mu := newFakeVaultServer(t)
+			defer srv.Close()
+
+			secret := startupSecret{Type: "kv", Path: path}
+			secret.Data.SecretKeyRef = []map[string]any{{"name": "creds", "key": "password"}}
+			require.NoError(t, newTestVault(t, srv.URL, engines).handleKVSecret(context.Background(), secret))
+
+			mu.Lock()
+			defer mu.Unlock()
+
+			require.Len(t, *writes, 1)
+			assert.Equal(t, expected, (*writes)[0].Data)
+		})
+	}
 }
