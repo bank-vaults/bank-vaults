@@ -438,3 +438,22 @@ purgeUnmanagedConfig:
 		})
 	}
 }
+
+// A path written with a trailing slash is the auth method Vault lists as oidc/:
+// it's neither enabled again nor purged.
+func TestConfigureKeepsAuthMethodWithTrailingSlash(t *testing.T) {
+	v, deletes := newPurgeTestVault(t)
+
+	require.NoError(t, v.LoadConfig("base.yml", parseTestConfig(t, `
+purgeUnmanagedConfig:
+  enabled: true
+auth:
+  - type: oidc
+    path: oidc/
+`)))
+
+	require.NoError(t, v.Configure(context.Background(), "base.yml"))
+
+	assert.Contains(t, deletes(), "/v1/sys/auth/stale")
+	assert.NotContains(t, deletes(), "/v1/sys/auth/oidc")
+}

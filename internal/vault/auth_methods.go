@@ -48,6 +48,9 @@ func initAuthConfig(auths []auth) []auth {
 			auths[index].Path = auth.Type
 		}
 
+		// The path is compared with the trimmed ones of getExistingAuthMethods.
+		auths[index].Path = strings.Trim(auths[index].Path, "/")
+
 		// Convert `map[interface{}]interface{}` to `map[string]interface{}` before sending the config to Vault API.
 		// That's because the config data can have a sub dict (like `provider_config` in JWT/OIDC).
 		// Without this conversion, Vault API will return the following error:

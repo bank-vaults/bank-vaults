@@ -46,6 +46,17 @@ func TestInitAuthConfig(t *testing.T) {
 			},
 		},
 		{
+			name: "trims slashes from the path",
+			input: []auth{
+				{Type: "jwt", Path: "jwt/"},
+				{Type: "jwt", Path: "/team/jwt/"},
+			},
+			expected: []auth{
+				{Type: "jwt", Path: "jwt"},
+				{Type: "jwt", Path: "team/jwt"},
+			},
+		},
+		{
 			name: "handles multiple auth methods",
 			input: []auth{
 				{Type: "kubernetes", Path: ""},
