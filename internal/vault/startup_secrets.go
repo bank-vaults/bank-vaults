@@ -51,7 +51,7 @@ func getOrDefaultSecretData(ctx context.Context, m any) (map[string]any, error) 
 		return map[string]any{}, err
 	}
 
-	secData := map[string]string{}
+	secData := map[string]any{}
 	for _, value := range values {
 		keyRef, err := cast.ToStringMapStringE(value)
 		if err != nil {
@@ -119,16 +119,17 @@ func readStartupSecret(ctx context.Context, startupSecret startupSecret, secretE
 	data := map[string]any{
 		"data": startupSecret.Data.Data,
 	}
-	if vaultKVVersion(startupSecret.Path, secretEngines) == "1" {
-		data = startupSecret.Data.Data
-	}
-
 	if len(startupSecret.Data.SecretKeyRef) > 0 {
 		secretData, err := getOrDefaultSecretData(ctx, startupSecret.Data.SecretKeyRef)
 		if err != nil {
 			return "", nil, errors.Wrap(err, "error getting secret data from k8s secret")
 		}
 		data = secretData
+	}
+
+	// KV v1 stores the request body as it is, there is no "data" wrapper around it
+	if vaultKVVersion(startupSecret.Path, secretEngines) == "1" {
+		data = cast.ToStringMap(data["data"])
 	}
 
 	return startupSecret.Path, data, nil
