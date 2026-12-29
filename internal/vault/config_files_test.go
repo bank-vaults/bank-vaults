@@ -284,8 +284,9 @@ func newPurgeTestVault(t *testing.T) (*vault, func() []string) {
 		},
 		"/v1/identity/group-alias/id": map[string]any{
 			"key_info": map[string]any{
-				"ga1": map[string]any{"name": "platform:admin"},
-				"ga2": map[string]any{"name": "stale"},
+				"ga1": map[string]any{"name": "platform:admin", "mount_accessor": "auth_oidc_1"},
+				"ga2": map[string]any{"name": "stale", "mount_accessor": "auth_oidc_1"},
+				"ga3": map[string]any{"name": "platform:admin", "mount_accessor": "auth_userpass_1"},
 			},
 		},
 	}
@@ -380,6 +381,7 @@ policies:
 		"/v1/sys/plugins/catalog/auth/stale",
 		"/v1/identity/group/name/stale",
 		"/v1/identity/group-alias/id/ga2",
+		"/v1/identity/group-alias/id/ga3",
 	}, deletes())
 }
 
@@ -394,6 +396,7 @@ func TestConfigureAppliesThePurgeSettingsOfEveryFile(t *testing.T) {
 		"/v1/sys/plugins/catalog/auth/stale",
 		"/v1/identity/group/name/stale",
 		"/v1/identity/group-alias/id/ga2",
+		"/v1/identity/group-alias/id/ga3",
 	}
 
 	tests := map[string]struct {

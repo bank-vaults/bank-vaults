@@ -17,6 +17,7 @@ package vault
 import (
 	"fmt"
 	"log/slog"
+	"maps"
 	"strings"
 
 	"emperror.dev/errors"
@@ -284,8 +285,10 @@ func (v *vault) addManagedGroupAliases(managedGroupAliases []groupAlias) error {
 	return nil
 }
 
-func (v *vault) getExistingGroupAliases() (map[string]string, error) {
-	existingGroupAliases := make(map[string]string)
+// getExistingGroupAliases gets all group-aliases that are already in Vault by their IDs.
+// The name alone doesn't identify an alias, since it can be used once on every auth mount.
+func (v *vault) getExistingGroupAliases() (map[string]groupAlias, error) {
+	existingGroupAliases := make(map[string]groupAlias)
 
 	existingGroupAliasesRaw, err := v.cl.Logical().ReadWithData(
 		"identity/group-alias/id", map[string][]string{"list": {"true"}})
@@ -298,18 +301,32 @@ func (v *vault) getExistingGroupAliases() (map[string]string, error) {
 		return nil, nil
 	}
 
+	existingAuths, err := v.getExistingAuthMethods()
+	if err != nil {
+		return nil, err
+	}
+	mountPaths := make(map[string]string)
+	for path, existingAuth := range existingAuths {
+		mountPaths[existingAuth.Accessor] = path
+	}
+
 	existingGroupAliasesData := cast.ToStringMap(existingGroupAliasesRaw.Data["key_info"])
 	for existingGroupAliasID, existingGroupAliasRaw := range existingGroupAliasesData {
 		existingGroupAlias := cast.ToStringMapString(existingGroupAliasRaw)
-		existingGroupAliases[existingGroupAlias["name"]] = existingGroupAliasID
+		existingGroupAliases[existingGroupAliasID] = groupAlias{
+			Name:      existingGroupAlias["name"],
+			MountPath: mountPaths[existingGroupAlias["mount_accessor"]],
+		}
 	}
 
 	return existingGroupAliases, nil
 }
 
-func getUnmanagedGroupAliases(existingGroupAliases map[string]string, managedGroupAliases []groupAlias) map[string]string {
+func getUnmanagedGroupAliases(existingGroupAliases map[string]groupAlias, managedGroupAliases []groupAlias) map[string]groupAlias {
 	for _, managedGroupAlias := range managedGroupAliases {
-		delete(existingGroupAliases, managedGroupAlias.Name)
+		maps.DeleteFunc(existingGroupAliases, func(_ string, existing groupAlias) bool {
+			return existing.Name == managedGroupAlias.Name && existing.MountPath == strings.Trim(managedGroupAlias.MountPath, "/")
+		})
 	}
 
 	return existingGroupAliases
@@ -327,12 +344,12 @@ func (v *vault) removeUnmanagedGroupAliases(managedGroupAliases []groupAlias) er
 	}
 	unmanagedGroupAliases := getUnmanagedGroupAliases(existingGroupAliases, managedGroupAliases)
 
-	for unmanagedGroupAliasName, unmanagedGroupAliasID := range unmanagedGroupAliases {
-		slog.Info(fmt.Sprintf("removing group-alias %s", unmanagedGroupAliasName))
+	for unmanagedGroupAliasID, unmanagedGroupAlias := range unmanagedGroupAliases {
+		slog.Info(fmt.Sprintf("removing group-alias %s@%s", unmanagedGroupAlias.Name, unmanagedGroupAlias.MountPath))
 		_, err := v.cl.Logical().Delete("identity/group-alias/id/" + unmanagedGroupAliasID)
 		if err != nil {
 			return errors.Wrapf(err, "error removing group-alias %s with ID %s from vault",
-				unmanagedGroupAliasName, unmanagedGroupAliasID)
+				unmanagedGroupAlias.Name, unmanagedGroupAliasID)
 		}
 	}
 
